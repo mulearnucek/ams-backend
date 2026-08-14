@@ -2,6 +2,7 @@ import { FastifyRequest, FastifyReply } from "fastify";
 import mongoose from "mongoose";
 import { AttendanceSession } from "@/plugins/db/models/attendance.model";
 import { User } from "@/plugins/db/models/auth.model";
+import { Batch } from "@/plugins/db/models/academics.model";
 
 export const createSession = async (
   request: FastifyRequest,
@@ -41,7 +42,7 @@ export const createSession = async (
       start_time,
       session_type
     })
-    
+
     if( exsistingSession) {
       return reply.status(409).send({
         status_code: 409,
@@ -49,8 +50,16 @@ export const createSession = async (
         data: "",
       });
     }
-    
-    
+
+    const batchDoc = await Batch.findById(batch).select("sem");
+    if (!batchDoc) {
+      return reply.status(404).send({
+        status_code: 404,
+        message: "Batch not found",
+        data: "",
+      });
+    }
+
     const newSession = new AttendanceSession({
       batch,
       subject,
@@ -59,6 +68,7 @@ export const createSession = async (
       end_time: new Date(end_time),
       hours_taken,
       session_type,
+      sem: batchDoc.sem,
       createdAt: new Date(),
       updatedAt: new Date(),
     });
@@ -105,10 +115,12 @@ export const getSession = async (
 ) => {
   try {
     const sessionId = request.params.id;
+    const userId = request.user.id;
+    const userRole = request.user.role;
 
     const session = await AttendanceSession.findById(sessionId)
-      .populate("batch", "name code year adm_year department")
-      .populate("subject", "name code subject_code sem type")
+      .populate("batch", "name id adm_year department sem")
+      .populate("subject", "name subject_code sem type")
       .populate("created_by", "name email first_name last_name")
       .populate("records.student", "name email first_name last_name profile");
 
@@ -118,6 +130,46 @@ export const getSession = async (
         message: "Attendance session not found",
         data: "",
       });
+    }
+
+    // Students can only view sessions in which they have a record, and only
+    // see their own record within that session (not classmates' records).
+    if (userRole === "student") {
+      const ownRecord = (session as any).records.find(
+        (r: any) => r.student && r.student._id.toString() === userId.toString()
+      );
+      if (!ownRecord) {
+        return reply.status(403).send({
+          status_code: 403,
+          message: "You are not authorized to view this attendance session",
+          data: "",
+        });
+      }
+      (session as any).records = [ownRecord];
+    }
+
+    // Parents can only view sessions their child was part of, scoped to the
+    // child's own record. Parent's child is stored on the user profile as
+    // `profile.child` (a User._id referencing the student).
+    if (userRole === "parent") {
+      let parentChild = (request.user as any)?.profile?.child;
+      if (!parentChild) {
+        const parentDoc = await User.findById(userId).select("profile.child").lean();
+        parentChild = (parentDoc as any)?.profile?.child;
+      }
+      const childRecord = parentChild
+        ? (session as any).records.find(
+            (r: any) => r.student && r.student._id.toString() === parentChild.toString()
+          )
+        : null;
+      if (!childRecord) {
+        return reply.status(403).send({
+          status_code: 403,
+          message: "You are not authorized to view this attendance session",
+          data: "",
+        });
+      }
+      (session as any).records = [childRecord];
     }
 
     return reply.send({
@@ -179,8 +231,8 @@ export const listSessions = async (
     const skip = (page - 1) * limit;
 
     const sessions = await AttendanceSession.find(filter)
-      .populate("batch", "name code year")
-      .populate("subject", "name code")
+      .populate("batch", "name id adm_year department sem")
+      .populate("subject", "name subject_code sem type")
       .populate("created_by", "name email first_name last_name")
       .select("-records")
       .sort({ start_time: -1 })
@@ -226,6 +278,7 @@ export const getRecentSessions = async (
       {
         $match: {
           created_by: createdByMatch,
+          archived: { $ne: true },
         },
       },
       {
@@ -274,6 +327,7 @@ export const getRecentSessions = async (
             name: "$batchInfo.name",
             department: "$batchInfo.department",
             adm_year: "$batchInfo.adm_year",
+            sem: "$batchInfo.sem",
           },
           subject: {
             _id: "$subjectInfo._id",

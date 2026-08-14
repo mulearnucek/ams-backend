@@ -1,5 +1,5 @@
 import { FastifyRequest, FastifyReply } from "fastify";
-import mongoose from "mongoose";
+import mongoose, { SortOrder } from "mongoose";
 import { User, Account } from "@/plugins/db/models/auth.model";
 import { Batch } from "@/plugins/db/models/academics.model";
 import { auth } from "@/plugins/auth";
@@ -48,6 +48,12 @@ const buildUserPayload = (user: any) => ({
 /** Roles that use the staff profile shape */
 const STAFF_ROLES = ["teacher", "principal", "hod", "admin", "staff"] as const;
 const isStaffRole = (role: string) => (STAFF_ROLES as readonly string[]).includes(role);
+
+/**
+ * Institution-assigned identifiers (a student's own candidate code, a parent's linked
+ * child) are set by staff, never chosen by the account holder
+ */
+const canManageRestrictedFields = (role: string) => ["admin", "hod", "principal"].includes(role);
 
 const ADMISSION_DUPLICATE_STATUS_CODE = 4221;
 const CANDIDATE_DUPLICATE_STATUS_CODE = 4222;
@@ -285,6 +291,7 @@ export const createUser = async (
 ) => {
   let duplicateCheckProfile: Record<string, unknown> | undefined;
   let duplicateExcludeUserId: string | undefined;
+  let childNameForResponse: string | undefined;
   try {
     const { image, phone, first_name, last_name, gender, profile } = request.body as {
       image?: string;
@@ -304,7 +311,7 @@ export const createUser = async (
     // Derive name from first_name + last_name
     const name = `${first_name_cased} ${last_name_cased}`;
 
-    const existingUser = await User.findById(userId).select("role").lean();
+    const existingUser = await User.findById(userId).select("role profile").lean();
     if (!existingUser) {
       return reply.status(404).send({
         status_code: 404,
@@ -313,18 +320,42 @@ export const createUser = async (
       });
     }
 
-    if (profile && typeof profile.batch === "string") {
-      profile.batch = new mongoose.Types.ObjectId(profile.batch as string);
-    }
-    if (profile) {
-      duplicateCheckProfile = profile;
+    // Merge incoming profile with existing profile to avoid overwriting pre-filled data (like candidate_code)
+    const mergedProfile = { ...(existingUser.profile as object ?? {}), ...(profile ?? {}) };
+
+    // Handle parent: resolve child_candidate_code → child User._id
+    if (existingUser.role === "parent" && (mergedProfile as any)?.child_candidate_code) {
+      const rawCode = (mergedProfile as any).child_candidate_code;
+      const code = normalizeStudentCode(rawCode);
+      const childUser = code
+        ? await User.findOne({ role: "student", "profile.candidate_code": code }).lean()
+        : null;
+
+      if (!childUser) {
+        return reply.status(404).send({
+          status_code: 404,
+          message: `No student found with candidate code "${rawCode}"`,
+          data: "",
+        });
+      }
+
+      (mergedProfile as any).child = childUser._id;
+      delete (mergedProfile as any).child_candidate_code;
+      childNameForResponse = childUser.name;
     }
 
-    if (existingUser.role === "student" && profile) {
+    if (mergedProfile && typeof (mergedProfile as any).batch === "string") {
+      (mergedProfile as any).batch = new mongoose.Types.ObjectId((mergedProfile as any).batch as string);
+    }
+    if (mergedProfile) {
+      duplicateCheckProfile = mergedProfile;
+    }
+
+    if (existingUser.role === "student" && mergedProfile) {
       try {
-        const { admNumber, candidateCode } = await assertStudentUniqueFields(profile, userId);
-        if (admNumber) profile.adm_number = admNumber;
-        if (candidateCode) profile.candidate_code = candidateCode;
+        const { admNumber, candidateCode } = await assertStudentUniqueFields(mergedProfile, userId);
+        if (admNumber) (mergedProfile as any).adm_number = admNumber;
+        if (candidateCode) (mergedProfile as any).candidate_code = candidateCode;
       } catch (validationError) {
         if (validationError instanceof StudentUniqueFieldError) {
           return reply.status(422).send({
@@ -349,7 +380,7 @@ export const createUser = async (
           image,
           gender,
           updatedAt: new Date(),
-          ...(profile ? { profile } : {}),
+          profile: mergedProfile,
         },
         { new: true }
       );
@@ -357,7 +388,7 @@ export const createUser = async (
       if (isDuplicateKeyError(updateError)) {
         const duplicateResponse = await resolveDuplicateStudentResponseFromError(
           updateError,
-          profile ?? {},
+          mergedProfile ?? {},
           userId
         );
         return reply.status(422).send(duplicateResponse);
@@ -373,30 +404,10 @@ export const createUser = async (
       });
     }
 
-    // Handle parent: resolve child_candidate_code → child User._id
-    if (user.role === "parent" && (profile as any)?.child_candidate_code) {
-      const rawCode = (profile as any).child_candidate_code;
-      const code = normalizeStudentCode(rawCode);
-      const childUser = code
-        ? await User.findOne({ role: "student", "profile.candidate_code": code })
-        : null;
-      if (!childUser) {
-        return reply.status(404).send({
-          status_code: 404,
-          message: `No student found with candidate code "${rawCode}"`,
-          data: "",
-        });
-      }
-      await User.findByIdAndUpdate(userId, {
-        "profile.child": childUser._id,
-        "profile.child_candidate_code": undefined,
-      });
-    }
-
     return reply.status(201).send({
       status_code: 201,
       message: "User profile created successfully",
-      data: "",
+      data: childNameForResponse ? { child_name: childNameForResponse } : "",
     });
   } catch (e) {
     if (isDuplicateKeyError(e) && duplicateCheckProfile) {
@@ -425,6 +436,7 @@ export const updateUser = async (
 ) => {
   let duplicateCheckProfile: Record<string, unknown> | undefined;
   let duplicateExcludeUserId: string | undefined;
+  let childNameForResponse: string | undefined;
   try {
     const userId = request.params.id || request.user.id;
     duplicateExcludeUserId = userId;
@@ -494,6 +506,12 @@ export const updateUser = async (
       }
     }
 
+    // Institution-assigned identifiers
+    if (body.profile && !canManageRestrictedFields(request.user.role)) {
+      delete body.profile.candidate_code;
+      delete body.profile.child_candidate_code;
+    }
+
     // Profile: merge-update fields using dot-notation to avoid overwriting other profile fields
     if (body.profile) {
       for (const [key, val] of Object.entries(body.profile)) {
@@ -509,7 +527,7 @@ export const updateUser = async (
         const rawCode = (body.profile as any).child_candidate_code;
         const code = normalizeStudentCode(rawCode);
         const childUser = code
-          ? await User.findOne({ role: "student", "profile.candidate_code": code })
+          ? await User.findOne({ role: "student", "profile.candidate_code": code }).lean()
           : null;
         if (!childUser) {
           return reply.status(404).send({
@@ -520,11 +538,13 @@ export const updateUser = async (
         }
         updatePayload["profile.child"] = childUser._id;
         delete updatePayload["profile.child_candidate_code"];
+        childNameForResponse = childUser.name;
       }
     }
 
     const targetRole = body.role ?? existingUser.role;
     let mergedStudentProfileForFallback: Record<string, unknown> | undefined;
+    const unsetPayload: Record<string, ""> = {};
     if (targetRole === "student") {
       const currentProfile = (existingUser.profile ?? {}) as Record<string, unknown>;
       const incomingProfile = (body.profile ?? {}) as Record<string, unknown>;
@@ -535,10 +555,26 @@ export const updateUser = async (
       mergedStudentProfileForFallback = mergedStudentProfile;
       duplicateCheckProfile = mergedStudentProfile;
 
+      // adm_number/candidate_code are decided here, not by the generic per-key loop above —
+      // an empty value must be $unset (not $set to ""), because the partialFilterExpression
+      // on their unique indexes only excludes documents where the field doesn't exist. Storing
+      // "" keeps the field present, so a second cleared student collides with the first one,
+      // and even an unrelated save that merely re-sends an already-empty field can trip it.
+      delete updatePayload["profile.adm_number"];
+      delete updatePayload["profile.candidate_code"];
+
       try {
         const { admNumber, candidateCode } = await assertStudentUniqueFields(mergedStudentProfile, userId);
-        if (admNumber) updatePayload["profile.adm_number"] = admNumber;
-        if (candidateCode) updatePayload["profile.candidate_code"] = candidateCode;
+        if (admNumber) {
+          updatePayload["profile.adm_number"] = admNumber;
+        } else if (Object.prototype.hasOwnProperty.call(incomingProfile, "adm_number")) {
+          unsetPayload["profile.adm_number"] = "";
+        }
+        if (candidateCode) {
+          updatePayload["profile.candidate_code"] = candidateCode;
+        } else if (Object.prototype.hasOwnProperty.call(incomingProfile, "candidate_code")) {
+          unsetPayload["profile.candidate_code"] = "";
+        }
       } catch (validationError) {
         if (validationError instanceof StudentUniqueFieldError) {
           return reply.status(422).send({
@@ -553,7 +589,9 @@ export const updateUser = async (
 
     let updated;
     try {
-      updated = await User.findByIdAndUpdate(userId, updatePayload, { new: true });
+      const updateOps: Record<string, unknown> = { $set: updatePayload };
+      if (Object.keys(unsetPayload).length > 0) updateOps.$unset = unsetPayload;
+      updated = await User.findByIdAndUpdate(userId, updateOps, { new: true });
     } catch (updateError) {
       if (isDuplicateKeyError(updateError)) {
         const fallbackProfile = mergedStudentProfileForFallback ?? {
@@ -578,7 +616,7 @@ export const updateUser = async (
     return reply.status(200).send({
       status_code: 200,
       message: "User updated successfully",
-      data: "",
+      data: childNameForResponse ? { child_name: childNameForResponse } : "",
     });
   } catch (e) {
     if (isDuplicateKeyError(e) && duplicateCheckProfile) {
@@ -642,12 +680,15 @@ export const listUser = async (
       role:    string;
       search?: string;
       batch?:  string;
+      sort?:   "name" | "email" | "createdAt";
+      order?:  "asc" | "desc";
+      full?:   boolean;
     };
   }>,
   reply: FastifyReply
 ) => {
   try {
-    const { page = 1, limit = 10, role, search, batch } = request.query;
+    const { page = 1, limit = 10, role, search, batch, sort = "name", order = "asc", full = false } = request.query;
     const skip = (page - 1) * limit;
 
     // Base filter
@@ -671,17 +712,33 @@ export const listUser = async (
       ];
     }
 
-    const [users, totalCount] = await Promise.all([
-      User.find(filter)
+    // Build sort object based on query params
+    const sortField = sort === "createdAt" ? "_id" : sort;
+    const sortOrder: SortOrder = order === "desc" ? -1 : 1;
+    const sortOption = { [sortField]: sortOrder };
+
+    let usersQuery = User.find(filter);
+
+    // Conditionally select fields based on the 'full' parameter
+    if (full) {
+      usersQuery = usersQuery
         .select("-password_hash")
         .populate({ path: "profile.batch", select: "name id adm_year department" })
-        .populate({ path: "profile.child", select: "first_name last_name email role profile" })
-        .sort({ "profile.candidate_code": 1, _id: -1 })
+        .populate({ path: "profile.child", select: "first_name last_name email role profile" });
+    } else {
+      usersQuery = usersQuery.select(
+        "name email role phone createdAt profile.candidate_code profile.adm_number profile.designation profile.relation profile.department"
+      );
+    }
+
+    const [users, totalCount] = await Promise.all([
+      usersQuery
+        .sort(sortOption)
         .skip(skip)
         .limit(limit)
         .lean(),
       User.countDocuments(filter),
-    ]); 
+    ]);
 
     const totalPages = Math.ceil(totalCount / limit);
 

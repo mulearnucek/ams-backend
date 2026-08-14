@@ -1,6 +1,7 @@
 import { FastifyRequest, FastifyReply } from "fastify";
 import { AttendanceSession } from "@/plugins/db/models/attendance.model";
 import { User } from "@/plugins/db/models/auth.model";
+import { resolveObjectIdString } from "@/lib/scope";
 import mongoose from "mongoose";
 
 export const createRecord = async (
@@ -17,12 +18,28 @@ export const createRecord = async (
       remarks?: string;
     };
 
+    if (!mongoose.Types.ObjectId.isValid(session) || !mongoose.Types.ObjectId.isValid(student)) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Invalid session or student ID format",
+        data: "",
+      });
+    }
+
     // Verify the session exists
     const attendanceSession = await AttendanceSession.findById(session);
     if (!attendanceSession) {
       return reply.status(404).send({
         status_code: 404,
         message: "Attendance session not found",
+        data: "",
+      });
+    }
+
+    if (attendanceSession.archived) {
+      return reply.status(409).send({
+        status_code: 409,
+        message: "This session belongs to a past semester and is now read-only",
         data: "",
       });
     }
@@ -76,12 +93,28 @@ export const createBulkRecords = async (
       records: Array<{ student: string; status: string; remarks?: string }>;
     };
 
+    if (!mongoose.Types.ObjectId.isValid(session)) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Invalid session ID format",
+        data: "",
+      });
+    }
+
     // Verify the session exists
     const attendanceSession = await AttendanceSession.findById(session);
     if (!attendanceSession) {
       return reply.status(404).send({
         status_code: 404,
         message: "Attendance session not found",
+        data: "",
+      });
+    }
+
+    if (attendanceSession.archived) {
+      return reply.status(409).send({
+        status_code: 409,
+        message: "This session belongs to a past semester and is now read-only",
         data: "",
       });
     }
@@ -93,6 +126,11 @@ export const createBulkRecords = async (
     const existingStudentIds = attendanceSession.records.map((r: any) => r.student.toString());
 
     for (const record of records) {
+      if (!mongoose.Types.ObjectId.isValid(record.student)) {
+        errors.push({ student: record.student, message: "Invalid student ID format" });
+        continue;
+      }
+
       if (existingStudentIds.includes(record.student)) {
         errors.push({ student: record.student, message: "Record already exists" });
         continue;
@@ -130,6 +168,83 @@ export const createBulkRecords = async (
   }
 };
 
+// Updates multiple existing records by recordId in one call (mirrors createBulkRecords,
+// which handles the create side). The frontend already targets PUT /attendance/record/bulk
+// with { session, updates: [{ recordId, status, remarks }] } — without this route, that
+// request fell through to PUT /:id with id="bulk", which isn't a valid ObjectId and crashed.
+export const updateBulkRecords = async (
+  request: FastifyRequest,
+  reply: FastifyReply
+) => {
+  try {
+    const { session, updates } = request.body as {
+      session: string;
+      updates: Array<{ recordId: string; status?: string; remarks?: string }>;
+    };
+
+    if (!mongoose.Types.ObjectId.isValid(session)) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Invalid session ID format",
+        data: "",
+      });
+    }
+
+    const attendanceSession = await AttendanceSession.findById(session);
+    if (!attendanceSession) {
+      return reply.status(404).send({
+        status_code: 404,
+        message: "Attendance session not found",
+        data: "",
+      });
+    }
+
+    if ((attendanceSession as any).archived) {
+      return reply.status(409).send({
+        status_code: 409,
+        message: "This session belongs to a past semester and is now read-only",
+        data: "",
+      });
+    }
+
+    const updated: any[] = [];
+    const errors: any[] = [];
+
+    for (const update of updates) {
+      if (!mongoose.Types.ObjectId.isValid(update.recordId)) {
+        errors.push({ recordId: update.recordId, message: "Invalid record ID format" });
+        continue;
+      }
+
+      const record = (attendanceSession as any).records.id(update.recordId);
+      if (!record) {
+        errors.push({ recordId: update.recordId, message: "Record not found in this session" });
+        continue;
+      }
+
+      if (update.status) record.status = update.status;
+      if (update.remarks !== undefined) record.remarks = update.remarks;
+      updated.push(record);
+    }
+
+    if (updated.length > 0) {
+      await attendanceSession.save();
+    }
+
+    return reply.send({
+      status_code: 200,
+      message: `Updated ${updated.length} attendance record(s)`,
+      data: { updated, errors: errors.length > 0 ? errors : undefined },
+    });
+  } catch (error) {
+    return reply.status(500).send({
+      status_code: 500,
+      message: "Failed to update bulk attendance records",
+      error: error instanceof Error ? error.message : "Unknown error",
+    });
+  }
+};
+
 export const getRecord = async (
   request: FastifyRequest<{ Params: { id: string } }>,
   reply: FastifyReply
@@ -138,6 +253,14 @@ export const getRecord = async (
     const recordId = request.params.id;
     const userId = request.user.id;
     const userRole = request.user.role;
+
+    if (!mongoose.Types.ObjectId.isValid(recordId)) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Invalid record ID format",
+        data: "",
+      });
+    }
 
     const sessionDoc = await AttendanceSession.findOne({ "records._id": new mongoose.Types.ObjectId(recordId) })
       .populate("records.student", "name email first_name last_name")
@@ -166,12 +289,9 @@ export const getRecord = async (
     // Parents can view only their child's attendance record. Parent's child is stored
     // on the user profile as `profile.child` (a User._id referencing the student).
     if (userRole === "parent") {
-      let parentChild = (request.user as any)?.profile?.child;
-      if (!parentChild) {
-        const parentDoc = await User.findById(userId).select("profile.child").lean();
-        parentChild = parentDoc?.profile?.child;
-      }
-      if (!parentChild || record.student._id.toString() !== parentChild.toString()) {
+      const parentDoc = await User.findById(userId).select("profile.child").lean();
+      const childIdStr = resolveObjectIdString((parentDoc as any)?.profile?.child);
+      if (!childIdStr || record.student._id.toString() !== childIdStr) {
         return reply.status(403).send({
           status_code: 403,
           message: "You are not authorized to view this attendance record",
@@ -272,19 +392,16 @@ export const listRecords = async (
 
     // Parents can list only their child's attendance records. Resolve `profile.child`.
     if (userRole === "parent") {
-      let parentChild = (request.user as any)?.profile?.child;
-      if (!parentChild) {
-        const parentDoc = await User.findById(userId).select("profile.child").lean();
-        parentChild = parentDoc?.profile?.child;
-      }
-      if (!parentChild) {
+      const parentDoc = await User.findById(userId).select("profile.child").lean();
+      const childIdStr = resolveObjectIdString((parentDoc as any)?.profile?.child);
+      if (!childIdStr) {
         return reply.status(403).send({
           status_code: 403,
           message: "Parent profile does not have an associated child",
           data: "",
         });
       }
-      recordMatch["records.student"] = new mongoose.Types.ObjectId(parentChild);
+      recordMatch["records.student"] = new mongoose.Types.ObjectId(childIdStr);
     }
     
     if (status) {
@@ -403,6 +520,14 @@ export const updateRecord = async (
     const recordId = request.params.id;
     const userId = request.user.id;
 
+    if (!mongoose.Types.ObjectId.isValid(recordId)) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Invalid record ID format",
+        data: "",
+      });
+    }
+
     const sessionDoc = await AttendanceSession.findOne({ "records._id": new mongoose.Types.ObjectId(recordId) })
       .populate("subject", "name code sem");
     if (!sessionDoc) {
@@ -423,6 +548,14 @@ export const updateRecord = async (
       return reply.status(403).send({
         status_code: 403,
         message: "You are not authorized to update this record",
+        data: "",
+      });
+    }
+
+    if ((sessionDoc as any).archived) {
+      return reply.status(409).send({
+        status_code: 409,
+        message: "This session belongs to a past semester and is now read-only",
         data: "",
       });
     }
@@ -493,6 +626,14 @@ export const deleteRecord = async (
     const recordId = request.params.id;
     const userId = request.user.id;
 
+    if (!mongoose.Types.ObjectId.isValid(recordId)) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Invalid record ID format",
+        data: "",
+      });
+    }
+
     const sessionDoc = await AttendanceSession.findOne({ "records._id": new mongoose.Types.ObjectId(recordId) });
     if (!sessionDoc) {
       return reply.status(404).send({
@@ -512,6 +653,14 @@ export const deleteRecord = async (
       return reply.status(403).send({
         status_code: 403,
         message: "You are not authorized to delete this record",
+        data: "",
+      });
+    }
+
+    if ((sessionDoc as any).archived) {
+      return reply.status(409).send({
+        status_code: 409,
+        message: "This session belongs to a past semester and is now read-only",
         data: "",
       });
     }

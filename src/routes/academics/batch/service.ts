@@ -2,6 +2,7 @@ import { FastifyRequest, FastifyReply } from "fastify";
 import mongoose from "mongoose";
 import { Batch } from "@/plugins/db/models/academics.model";
 import { User } from "@/plugins/db/models/auth.model";
+import { AttendanceSession } from "@/plugins/db/models/attendance.model";
 
 interface ListBatchesQuery {
   page?: number;
@@ -431,6 +432,33 @@ export const advanceSemHandler = async (
         updated.push({ _id: String(batch._id), name: batch.name, previousSem: batch.sem, sem: nextSem });
         await Batch.updateOne({ _id: batch._id }, { $set: { sem: nextSem } });
       }
+    }
+
+    // Recompute archived status for every batch whose sem changed. This has to be a full
+    // recompute rather than a one-way "archive the sem being left" sweep, because sem can
+    // move backward too (the explicit-set path above isn't restricted to +1) — a session
+    // archived while the batch was ahead of it must un-archive if the batch drops back to
+    // (or below) that session's sem.
+    const archiveOps = updated
+      .filter((u) => u.previousSem !== u.sem)
+      .flatMap((u) => {
+        const newSemNum = Number.parseInt(u.sem, 10);
+        if (!Number.isFinite(newSemNum)) return [];
+
+        const archivedSems: string[] = [];
+        const activeSems: string[] = [];
+        for (let s = MIN_SEM; s <= MAX_SEM; s++) {
+          (s < newSemNum ? archivedSems : activeSems).push(String(s));
+        }
+
+        const batchId = new mongoose.Types.ObjectId(u._id);
+        return [
+          { updateMany: { filter: { batch: batchId, sem: { $in: archivedSems } }, update: { $set: { archived: true } } } },
+          { updateMany: { filter: { batch: batchId, sem: { $in: activeSems } }, update: { $set: { archived: false } } } },
+        ];
+      });
+    if (archiveOps.length > 0) {
+      await AttendanceSession.bulkWrite(archiveOps);
     }
 
     return reply.send({
