@@ -57,7 +57,7 @@ export const listSubjectsHandler = async (
     if (sem) filter.sem = sem;
     if (type) filter.type = type;
     if (scheme) filter.scheme = scheme;
-    if (department) filter.department = department;
+    if (department && department !== "all") filter.department = department;
 
     const subjects = await Subject.find(filter)
       .skip(skip)
@@ -105,6 +105,31 @@ export const listSchemesHandler = async (
     return reply.status(500).send({
       status_code: 500,
       message: "Failed to retrieve schemes",
+      error: error instanceof Error ? error.message : "Unknown error",
+    });
+  }
+};
+
+export const listDepartmentsHandler = async (
+  request: FastifyRequest,
+  reply: FastifyReply
+) => {
+  try {
+    const { scheme } = request.query as { scheme?: string };
+    const filter: Record<string, any> = {};
+    if (scheme) filter.scheme = scheme;
+    const departments = await Subject.distinct("department", filter);
+    departments.sort();
+
+    return reply.send({
+      status_code: 200,
+      message: "Departments retrieved successfully",
+      data: { departments },
+    });
+  } catch (error) {
+    return reply.status(500).send({
+      status_code: 500,
+      message: "Failed to retrieve departments",
       error: error instanceof Error ? error.message : "Unknown error",
     });
   }

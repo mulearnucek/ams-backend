@@ -14,6 +14,15 @@ export const listSubjectsSchema: RouteShorthandOptions["schema"] = {
   },
 };
 
+export const listDepartmentsSchema: RouteShorthandOptions["schema"] = {
+  querystring: {
+    type: "object",
+    properties: {
+      scheme: { type: "string" },
+    },
+  },
+};
+
 export const getSubjectByIdSchema: RouteShorthandOptions["schema"] = {
   params: {
     type: "object",

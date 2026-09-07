@@ -680,7 +680,7 @@ export const listUser = async (
       role:    string;
       search?: string;
       batch?:  string;
-      sort?:   "name" | "email" | "createdAt";
+      sort?:   "name" | "email" | "createdAt" | "candidate_code";
       order?:  "asc" | "desc";
       full?:   boolean;
     };
@@ -713,7 +713,12 @@ export const listUser = async (
     }
 
     // Build sort object based on query params
-    const sortField = sort === "createdAt" ? "_id" : sort;
+    const sortField =
+      sort === "createdAt"
+        ? "_id"
+        : sort === "candidate_code"
+        ? "profile.candidate_code"
+        : sort;
     const sortOrder: SortOrder = order === "desc" ? -1 : 1;
     const sortOption = { [sortField]: sortOrder };
 

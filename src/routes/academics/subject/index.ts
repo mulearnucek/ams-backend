@@ -4,6 +4,7 @@ import { isAdmin } from "@/middleware/roles";
 import {
   listSubjectsHandler,
   listSchemesHandler,
+  listDepartmentsHandler,
   getSubjectByIdHandler,
   createSubjectHandler,
   updateSubjectHandler,
@@ -11,6 +12,7 @@ import {
 } from "./service";
 import { 
   listSubjectsSchema, 
+  listDepartmentsSchema,
   getSubjectByIdSchema, 
   createSubjectSchema, 
   updateSubjectSchema, 
@@ -26,6 +28,9 @@ export default async function (fastify: FastifyInstance) {
 
   // Distinct scheme values - accessible by any staff and students
   fastify.get("/schemes", listSchemesHandler);
+
+  // Distinct department values - accessible by any staff and students
+  fastify.get("/departments", { schema: listDepartmentsSchema }, listDepartmentsHandler);
 
   // Get single subject - accessible by any staff and students
   fastify.get("/:id", { schema: getSubjectByIdSchema }, getSubjectByIdHandler);
