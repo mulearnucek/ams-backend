@@ -66,10 +66,10 @@ export const bulkCreateGradeEntriesSchema: RouteShorthandOptions["schema"] = {
 export const gradeEntryMatrixSchema: RouteShorthandOptions["schema"] = {
   querystring: {
     type: "object",
-    required: ["batch", "subject"],
     properties: {
       batch: { type: "string" },
       subject: { type: "string" },
+      sheet: { type: "string" },
     },
   },
 };

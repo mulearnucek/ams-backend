@@ -3,22 +3,75 @@ import mongoose from "mongoose";
 
 const { Schema, model } = mongoose;
 
-const gradeFieldSchema = new Schema(
+const gradeSheetSchema = new Schema(
     {
         _id : { type: String, default: () => new mongoose.Types.ObjectId().toString() },
         batch : {
             type: mongoose.Schema.Types.ObjectId,
             ref: "Batch",
-            required:true,
+            required: true,
         },
         subject : {
             type: mongoose.Schema.Types.ObjectId,
             ref: "Subject",
-            required:true,
+            required: true,
+        },
+        created_by : {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true,
+        },
+        shared_with: [
+            {
+                user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+                access: { type: String, enum: ["view", "edit"], default: "view" },
+            },
+        ],
+        published : { type: Boolean, required: true, default: false },
+        published_at : { type: Date },
+        sem : { type: String },
+    },
+    { collection: "grade_sheet", timestamps: true }
+);
+
+gradeSheetSchema.index({ batch: 1, subject: 1 }, { unique: true });
+
+export const gradeEntrySubSchema = new Schema(
+    {
+        user: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "User",
+            required: true,
+        },
+        mark: { type: Number, required: true },
+        is_absent: { type: Boolean, required: true, default: false },
+        remarks: { type: String },
+        updated_at: { type: Date, default: Date.now },
+    },
+    { _id: false }
+);
+
+const gradeFieldSchema = new Schema(
+    {
+        _id : { type: String, default: () => new mongoose.Types.ObjectId().toString() },
+        grade_sheet : {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "GradeSheet",
+            required: false,
+        },
+        batch : {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Batch",
+            required: false,
+        },
+        subject : {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Subject",
+            required: false,
         },
         type : {
 			type: String,
-			required:true,
+			required: true,
 			enum: ["exam", "assignment", "practical" , "attendance", "moderation"]
 		},
         name: { type: String, required: true },
@@ -29,9 +82,7 @@ const gradeFieldSchema = new Schema(
             },
         },
         weightage : { type: Number, required: true },
-        // Whether students/parents can see this column and its marks yet —
-        // teachers keep working on it privately until they toggle this on.
-        published : { type: Boolean, required: true, default: false },
+        published : { type: Boolean, required: false, default: false },
         value : {
             type : String,
             required : false,
@@ -47,9 +98,15 @@ const gradeFieldSchema = new Schema(
             type : Date,
             required : false,
         },
+        entries : {
+            type: [gradeEntrySubSchema],
+            default: [],
+        },
     },
-    { collection: "grade_field" },
+    { collection: "grade_field", timestamps: true },
 );
+
+gradeFieldSchema.index({ "entries.user": 1 });
 
 gradeFieldSchema.pre('save', function(next) {
     if (this.type != "moderation") {
@@ -96,7 +153,8 @@ const gradeEntrySchema = new Schema(
 );  
 
 
+const GradeSheet = model("GradeSheet", gradeSheetSchema);
 const GradeField = model("GradeField", gradeFieldSchema);
 const GradeEntry = model("GradeEntry", gradeEntrySchema);
 
-export { GradeField, GradeEntry };
+export { GradeSheet, GradeField, GradeEntry };

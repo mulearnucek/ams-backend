@@ -32,7 +32,7 @@ export default async function (fastify: FastifyInstance) {
   fastify.get("/", { schema: listGradeEntriesSchema }, listGradeEntriesHandler);
 
   // Pivoted student x grade-field matrix for one batch+subject
-  fastify.get("/matrix", { schema: gradeEntryMatrixSchema, preHandler: [isAnyStaff] }, getGradeEntryMatrixHandler);
+  fastify.get("/matrix", { schema: gradeEntryMatrixSchema }, getGradeEntryMatrixHandler);
 
   // Per-student, per-subject capped internal totals for a whole batch for class performance / semester report
   fastify.get("/summary", { schema: gradeEntrySummarySchema, preHandler: [isAnyStaff] }, getGradeEntrySummaryHandler);

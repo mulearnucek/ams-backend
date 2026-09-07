@@ -1,6 +1,6 @@
 import { FastifyRequest, FastifyReply } from "fastify";
 import mongoose from "mongoose";
-import { GradeField, GradeEntry } from "@/plugins/db/models/grade.models";
+import { GradeField, GradeEntry, GradeSheet } from "@/plugins/db/models/grade.models";
 import { Batch, Subject } from "@/plugins/db/models/academics.model";
 import { AttendanceSession } from "@/plugins/db/models/attendance.model";
 import { User } from "@/plugins/db/models/auth.model";
@@ -50,25 +50,35 @@ async function computeAttendanceMarks(
   });
 }
 
-/** Writes computed attendance marks as GradeEntry rows in one bulkWrite — creates or overwrites. */
-async function syncAttendanceEntries(gradeField: { _id: unknown; batch: unknown; subject: unknown; total_mark?: number | null }): Promise<number> {
-  const marks = await computeAttendanceMarks(String(gradeField.batch), String(gradeField.subject), gradeField.total_mark ?? 0);
+/** Writes computed attendance marks directly into GradeField.entries in one update. */
+async function syncAttendanceEntries(gradeField: { _id: unknown; grade_sheet?: unknown; batch?: unknown; subject?: unknown; total_mark?: number | null }): Promise<number> {
+  let batch = gradeField.batch;
+  let subject = gradeField.subject;
+  if ((!batch || !subject) && gradeField.grade_sheet) {
+    const sheet = await GradeSheet.findById(gradeField.grade_sheet);
+    if (sheet) {
+      batch = sheet.batch;
+      subject = sheet.subject;
+    }
+  }
+  if (!batch || !subject) return 0;
+  const marks = await computeAttendanceMarks(String(batch), String(subject), gradeField.total_mark ?? 0);
   if (marks.length === 0) return 0;
 
   const now = new Date();
-  const ops = marks.map(({ user, mark, attended, total }) => ({
-    updateOne: {
-      filter: { user, grade_field: gradeField._id },
-      update: {
-        $set: { mark, is_absent: false, remarks: `${attended}/${total}`, updated_at: now },
-        $setOnInsert: { _id: new mongoose.Types.ObjectId().toString(), user, grade_field: gradeField._id },
-      },
-      upsert: true,
-    },
+  const newEntries = marks.map(({ user, mark, attended, total }) => ({
+    user: new mongoose.Types.ObjectId(user),
+    mark,
+    is_absent: false,
+    remarks: `${attended}/${total}`,
+    updated_at: now,
   }));
 
-  await GradeEntry.bulkWrite(ops);
-  return ops.length;
+  await GradeField.findByIdAndUpdate(gradeField._id, {
+    $set: { entries: newEntries },
+  });
+
+  return newEntries.length;
 }
 
 /**
@@ -96,6 +106,7 @@ interface ListGradeFieldsQuery {
   limit?: number;
   batch?: string;
   subject?: string;
+  sheet?: string;
   type?: "exam" | "assignment" | "practical" | "attendance" | "moderation";
 }
 
@@ -105,8 +116,9 @@ interface GetGradeFieldParams {
 
 interface CreateGradeFieldBody {
   _id?: string;
-  batch: string;
-  subject: string;
+  grade_sheet?: string;
+  batch?: string;
+  subject?: string;
   type: "exam" | "assignment" | "practical" | "attendance" | "moderation";
   name: string;
   /** Required for every type except moderation (which applies its raw `value` directly, uncapped). */
@@ -123,6 +135,7 @@ interface UpdateGradeFieldParams {
 }
 
 interface UpdateGradeFieldBody {
+  grade_sheet?: string;
   batch?: string;
   subject?: string;
   type?: "exam" | "assignment" | "practical" | "attendance" | "moderation";
@@ -143,13 +156,21 @@ export const listGradeFieldsHandler = async (
   reply: FastifyReply
 ) => {
   try {
-    const { page = 1, limit = 10, subject, type } = request.query as ListGradeFieldsQuery;
+    const { page = 1, limit = 10, subject, type, sheet } = request.query as ListGradeFieldsQuery;
     let { batch } = request.query as ListGradeFieldsQuery;
     const skip = (page - 1) * limit;
 
     const requester = await User.findById(request.user.id).lean();
     if (!requester) {
       return reply.status(404).send({ status_code: 404, message: "User not found", data: "" });
+    }
+
+    let targetSheet: any = null;
+    if (sheet) {
+      targetSheet = await GradeSheet.findById(sheet);
+      if (targetSheet) {
+        batch = String(targetSheet.batch);
+      }
     }
 
     const selfScopedBatch = await resolveSelfScopedBatch(requester as any);
@@ -167,8 +188,15 @@ export const listGradeFieldsHandler = async (
 
     // Build filter
     const filter: any = {};
-    if (batch) filter.batch = batch;
-    if (subject) filter.subject = subject;
+    if (sheet) {
+      filter.$or = [
+        { grade_sheet: sheet },
+        ...(targetSheet ? [{ batch: targetSheet.batch, subject: targetSheet.subject }] : []),
+      ];
+    } else {
+      if (batch) filter.batch = batch;
+      if (subject) filter.subject = subject;
+    }
     if (type) filter.type = type;
 
     const gradeFields = await GradeField.find(filter)
@@ -242,6 +270,35 @@ export const createGradeFieldHandler = async (
   try {
     const gradeFieldData = request.body as CreateGradeFieldBody;
 
+    let gradeSheet: any = null;
+    if (gradeFieldData.grade_sheet) {
+      gradeSheet = await GradeSheet.findById(gradeFieldData.grade_sheet);
+      if (!gradeSheet) {
+        return reply.status(404).send({ status_code: 404, message: "Grade sheet not found", data: "" });
+      }
+      gradeFieldData.batch = gradeFieldData.batch || String(gradeSheet.batch);
+      gradeFieldData.subject = gradeFieldData.subject || String(gradeSheet.subject);
+    } else if (gradeFieldData.batch && gradeFieldData.subject) {
+      gradeSheet = await GradeSheet.findOne({ batch: gradeFieldData.batch, subject: gradeFieldData.subject });
+      if (!gradeSheet) {
+        gradeSheet = await GradeSheet.create({
+          batch: gradeFieldData.batch,
+          subject: gradeFieldData.subject,
+          created_by: request.user.id,
+          published: false,
+        });
+      }
+      gradeFieldData.grade_sheet = String(gradeSheet._id);
+    }
+
+    if (!gradeFieldData.batch || !gradeFieldData.subject) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "grade_sheet or both batch and subject are required",
+        data: "",
+      });
+    }
+
     // Validate batch exists
     const batch = await Batch.findById(gradeFieldData.batch);
     if (!batch) {
@@ -295,8 +352,10 @@ export const createGradeFieldHandler = async (
 
       // Only non-moderation fields participate in the weightage pool.
       const existingFields = await GradeField.find({
-        batch: gradeFieldData.batch,
-        subject: gradeFieldData.subject,
+        $or: [
+          ...(gradeFieldData.grade_sheet ? [{ grade_sheet: gradeFieldData.grade_sheet }] : []),
+          { batch: gradeFieldData.batch, subject: gradeFieldData.subject },
+        ],
         type: { $ne: "moderation" },
       });
 
@@ -485,8 +544,6 @@ export const deleteGradeFieldHandler = async (
     }
 
     await GradeField.findByIdAndDelete(id);
-    // Cascade: entries for a deleted column are meaningless without it.
-    await GradeEntry.deleteMany({ grade_field: id });
 
     return reply.send({
       status_code: 200,

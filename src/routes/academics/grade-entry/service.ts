@@ -1,6 +1,6 @@
 import { FastifyRequest, FastifyReply } from "fastify";
 import mongoose from "mongoose";
-import { GradeEntry, GradeField } from "@/plugins/db/models/grade.models";
+import { GradeEntry, GradeField, GradeSheet } from "@/plugins/db/models/grade.models";
 import { User } from "@/plugins/db/models/auth.model";
 import { Batch } from "@/plugins/db/models/academics.model";
 import { getScopeBatchFilter } from "@/lib/scope";
@@ -47,8 +47,9 @@ interface DeleteGradeEntryParams {
 }
 
 interface GradeEntryMatrixQuery {
-  batch: string;
-  subject: string;
+  batch?: string;
+  subject?: string;
+  sheet?: string;
 }
 
 interface GradeEntrySummaryQuery {
@@ -102,31 +103,40 @@ export const listGradeEntriesHandler = async (
       user = String(childId);
     }
 
-    // Build filter
-    const filter: any = {};
-    if (user) filter.user = user;
-    if (grade_field) filter.grade_field = grade_field;
-    if (is_absent !== undefined) filter.is_absent = is_absent;
+    // Build filter for GradeField
+    const fieldFilter: any = {};
+    if (grade_field) fieldFilter._id = grade_field;
+    if (user) fieldFilter["entries.user"] = user;
 
-    let gradeEntries = await GradeEntry.find(filter)
-      .populate("user", "first_name last_name email role")
-      .populate({
-        path: "grade_field",
-        populate: [
-          { path: "batch", select: "name adm_year department" },
-          { path: "subject", select: "_id name sem subject_code type total_marks" },
-        ],
-      })
-      .skip(skip)
-      .limit(limit)
-      .sort({ updated_at: -1 });
+    let gradeFields = await GradeField.find(fieldFilter)
+      .populate("batch", "name adm_year department")
+      .populate("subject", "_id name sem subject_code type total_marks")
+      .populate("grade_sheet", "published")
+      .lean();
 
-    // Student/parent must never see marks for a field the teacher hasn't published yet.
     if (isSelfScoped) {
-      gradeEntries = gradeEntries.filter((entry: any) => entry.grade_field?.published === true);
+      gradeFields = gradeFields.filter((gf: any) => gf.published === true || gf.grade_sheet?.published === true);
     }
 
-    const total = await GradeEntry.countDocuments(filter);
+    const allMatchingEntries: any[] = [];
+    for (const field of gradeFields as any[]) {
+      for (const entry of (field.entries || [])) {
+        if (user && String(entry.user) !== String(user)) continue;
+        if (is_absent !== undefined && entry.is_absent !== is_absent) continue;
+        allMatchingEntries.push({
+          _id: `${field._id}_${entry.user}`,
+          user: entry.user,
+          grade_field: field,
+          mark: entry.mark,
+          is_absent: entry.is_absent,
+          remarks: entry.remarks,
+          updated_at: entry.updated_at,
+        });
+      }
+    }
+
+    const total = allMatchingEntries.length;
+    const gradeEntries = allMatchingEntries.slice(skip, skip + limit);
 
     return reply.send({
       status_code: 200,
@@ -257,6 +267,25 @@ export const createGradeEntryHandler = async (
 
     const gradeEntry = await GradeEntry.create(entryData);
 
+    await GradeField.updateOne(
+      { _id: gradeEntryData.grade_field },
+      { $pull: { entries: { user: gradeEntryData.user } } }
+    );
+    await GradeField.updateOne(
+      { _id: gradeEntryData.grade_field },
+      {
+        $push: {
+          entries: {
+            user: gradeEntryData.user,
+            mark: entryData.mark,
+            is_absent: entryData.is_absent,
+            remarks: entryData.remarks || "",
+            updated_at: entryData.updated_at,
+          },
+        },
+      }
+    );
+
     const populatedGradeEntry = await GradeEntry.findById(gradeEntry._id)
       .populate("user", "first_name last_name email role")
       .populate({
@@ -356,6 +385,26 @@ export const bulkCreateGradeEntriesHandler = async (
         };
 
         const gradeEntry = await GradeEntry.create(finalData);
+
+        await GradeField.updateOne(
+          { _id: entryData.grade_field },
+          { $pull: { entries: { user: entryData.user } } }
+        );
+        await GradeField.updateOne(
+          { _id: entryData.grade_field },
+          {
+            $push: {
+              entries: {
+                user: entryData.user,
+                mark: finalData.mark,
+                is_absent: finalData.is_absent,
+                remarks: finalData.remarks || "",
+                updated_at: finalData.updated_at,
+              },
+            },
+          }
+        );
+
         results.successful.push(gradeEntry);
       } catch (error) {
         results.failed.push({
@@ -488,6 +537,27 @@ export const updateGradeEntryHandler = async (
         ],
       });
 
+    if (updatedGradeEntry) {
+      await GradeField.updateOne(
+        { _id: updatedGradeEntry.grade_field },
+        { $pull: { entries: { user: (updatedGradeEntry.user as any)?._id || updatedGradeEntry.user } } }
+      );
+      await GradeField.updateOne(
+        { _id: updatedGradeEntry.grade_field },
+        {
+          $push: {
+            entries: {
+              user: (updatedGradeEntry.user as any)?._id || updatedGradeEntry.user,
+              mark: updatedGradeEntry.mark,
+              is_absent: updatedGradeEntry.is_absent,
+              remarks: updatedGradeEntry.remarks || "",
+              updated_at: updatedGradeEntry.updated_at,
+            },
+          },
+        }
+      );
+    }
+
     return reply.send({
       status_code: 200,
       message: "Grade entry updated successfully",
@@ -519,6 +589,11 @@ export const deleteGradeEntryHandler = async (
       });
     }
 
+    await GradeField.updateOne(
+      { _id: gradeEntry.grade_field },
+      { $pull: { entries: { user: gradeEntry.user } } }
+    );
+
     return reply.send({
       status_code: 200,
       message: "Grade entry deleted successfully",
@@ -542,22 +617,78 @@ export const getGradeEntryMatrixHandler = async (
   reply: FastifyReply
 ) => {
   try {
-    const { batch, subject } = request.query as GradeEntryMatrixQuery;
+    let { batch, subject, sheet } = request.query as GradeEntryMatrixQuery;
 
     const requester = await User.findById(request.user.id);
     if (!requester) {
       return reply.status(404).send({ status_code: 404, message: "User not found", data: "" });
     }
 
-    if (!(await isBatchInScope(requester, batch))) {
-      return reply.status(403).send({
-        status_code: 403,
-        message: "This batch is outside your access scope",
+    let gradeSheet = null;
+    if (sheet) {
+      gradeSheet = await GradeSheet.findById(sheet);
+      if (gradeSheet) {
+        batch = String(gradeSheet.batch);
+        subject = String(gradeSheet.subject);
+      }
+    } else if (batch && subject) {
+      gradeSheet = await GradeSheet.findOne({ batch, subject });
+    }
+
+    if (!batch || !subject) {
+      return reply.status(400).send({
+        status_code: 400,
+        message: "Either sheet ID or both batch and subject are required",
         data: "",
       });
     }
 
-    const gradeFields = await GradeField.find({ batch, subject })
+    if (requester.role === "student") {
+      const studentBatch = String((requester as any).profile?.batch);
+      if (studentBatch !== String(batch)) {
+        return reply.status(403).send({
+          status_code: 403,
+          message: "You can only view grades for your own batch",
+          data: "",
+        });
+      }
+
+      if (gradeSheet && !gradeSheet.published) {
+        return reply.status(403).send({
+          status_code: 403,
+          message: "This grade sheet is currently in draft and has not been published.",
+          data: "",
+        });
+      }
+    }
+
+    if (requester.role === "parent") {
+      const childBatch = String((requester as any).profile?.child?.batch);
+      if (childBatch !== String(batch)) {
+        return reply.status(403).send({
+          status_code: 403,
+          message: "You can only view grades for your child's batch",
+          data: "",
+        });
+      }
+
+      if (gradeSheet && !gradeSheet.published) {
+        return reply.status(403).send({
+          status_code: 403,
+          message: "This grade sheet is currently in draft and has not been published.",
+          data: "",
+        });
+      }
+    }
+
+    const fieldFilter: any = {
+      $or: [
+        ...(gradeSheet ? [{ grade_sheet: gradeSheet._id }] : []),
+        { batch, subject },
+      ],
+    };
+
+    const gradeFields = await GradeField.find(fieldFilter)
       .populate("subject", "_id name subject_code total_marks pass_mark")
       .sort({ createdAt: 1 });
 
@@ -571,17 +702,22 @@ export const getGradeEntryMatrixHandler = async (
       .sort({ "profile.candidate_code": 1 })
       .lean();
 
-    const gradeFieldIds = gradeFields.map((gf) => gf._id);
-    const entries = gradeFieldIds.length > 0
-      ? await GradeEntry.find({ grade_field: { $in: gradeFieldIds } }).lean()
-      : [];
-
     const entryMap: Record<string, Record<string, any>> = {};
-    for (const entry of entries as any[]) {
-      const sid = String(entry.user);
-      const gfid = String(entry.grade_field);
-      if (!entryMap[sid]) entryMap[sid] = {};
-      entryMap[sid][gfid] = entry;
+    for (const gf of gradeFields) {
+      const gfid = String(gf._id);
+      for (const entry of ((gf as any).entries || [])) {
+        const sid = String(entry.user);
+        if (!entryMap[sid]) entryMap[sid] = {};
+        entryMap[sid][gfid] = {
+          _id: `${gfid}_${sid}`,
+          user: sid,
+          grade_field: gfid,
+          mark: entry.mark,
+          is_absent: entry.is_absent,
+          remarks: entry.remarks,
+          updated_at: entry.updated_at,
+        };
+      }
     }
 
     const studentRows = students.map((s: any) => ({
@@ -627,7 +763,15 @@ export const getGradeEntrySummaryHandler = async (
       });
     }
 
-    const gradeFields = await GradeField.find({ batch })
+    const batchSheets = await GradeSheet.find({ batch }).select("_id").lean();
+    const sheetIds = batchSheets.map((s) => s._id);
+
+    const gradeFields = await GradeField.find({
+      $or: [
+        { batch },
+        { grade_sheet: { $in: sheetIds } },
+      ],
+    })
       .populate("subject", "name subject_code sem total_marks")
       .lean();
 
@@ -641,17 +785,14 @@ export const getGradeEntrySummaryHandler = async (
       .sort({ "profile.candidate_code": 1 })
       .lean();
 
-    const gradeFieldIds = gradeFields.map((gf: any) => gf._id);
-    const entries = gradeFieldIds.length > 0
-      ? await GradeEntry.find({ grade_field: { $in: gradeFieldIds } }).lean()
-      : [];
-
     const entryMap: Record<string, Record<string, any>> = {};
-    for (const entry of entries as any[]) {
-      const gfid = String(entry.grade_field);
-      const sid = String(entry.user);
-      if (!entryMap[gfid]) entryMap[gfid] = {};
-      entryMap[gfid][sid] = entry;
+    for (const gf of gradeFields as any[]) {
+      const gfid = String(gf._id);
+      entryMap[gfid] = {};
+      for (const entry of (gf.entries || [])) {
+        const sid = String(entry.user);
+        entryMap[gfid][sid] = entry;
+      }
     }
 
     // Group grade fields by subject
@@ -725,19 +866,6 @@ export const bulkUpsertGradeEntriesHandler = async (
     const gradeFields = await GradeField.find({ _id: { $in: gradeFieldIds } });
     const gradeFieldMap = new Map(gradeFields.map((gf) => [String(gf._id), gf]));
 
-    // Every referenced grade field's batch must be within the requester's scope —
-    // checked once per distinct batch, not per entry.
-    const batchIds = [...new Set(gradeFields.map((gf) => String(gf.batch)))];
-    for (const batchId of batchIds) {
-      if (!(await isBatchInScope(requester, batchId))) {
-        return reply.status(403).send({
-          status_code: 403,
-          message: "One or more grade fields belong to a batch outside your access scope",
-          data: "",
-        });
-      }
-    }
-
     const now = new Date();
     const ops: any[] = [];
     const rejected: Array<{ data: BulkUpsertGradeEntryItem; reason: string }> = [];
@@ -764,23 +892,27 @@ export const bulkUpsertGradeEntriesHandler = async (
         continue;
       }
 
+      const userOid = new mongoose.Types.ObjectId(entryData.user);
       ops.push({
         updateOne: {
-          filter: { user: entryData.user, grade_field: entryData.grade_field },
+          filter: { _id: entryData.grade_field },
+          update: { $pull: { entries: { user: userOid } } },
+        },
+      });
+      ops.push({
+        updateOne: {
+          filter: { _id: entryData.grade_field },
           update: {
-            $set: {
-              mark,
-              is_absent: entryData.is_absent,
-              remarks: entryData.remarks ?? "",
-              updated_at: now,
-            },
-            $setOnInsert: {
-              _id: new mongoose.Types.ObjectId().toString(),
-              user: entryData.user,
-              grade_field: entryData.grade_field,
+            $push: {
+              entries: {
+                user: userOid,
+                mark,
+                is_absent: entryData.is_absent,
+                remarks: entryData.remarks ?? "",
+                updated_at: now,
+              },
             },
           },
-          upsert: true,
         },
       });
     }
@@ -793,12 +925,13 @@ export const bulkUpsertGradeEntriesHandler = async (
       });
     }
 
-    const result = await GradeEntry.bulkWrite(ops);
+    const result = await GradeField.bulkWrite(ops);
 
+    const savedCount = entries.length - rejected.length;
     const statusCode = rejected.length > 0 ? 207 : 200;
     return reply.status(statusCode).send({
       status_code: statusCode,
-      message: `Bulk upsert completed. ${ops.length} saved, ${rejected.length} rejected.`,
+      message: `Bulk upsert completed. ${savedCount} saved, ${rejected.length} rejected.`,
       data: {
         matchedCount: result.matchedCount,
         modifiedCount: result.modifiedCount,
