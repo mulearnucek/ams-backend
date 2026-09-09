@@ -15,16 +15,17 @@ export const getOverview = async (
       {
         $group: {
           _id: { session: "$_id", subject: "$subject", start_time: "$start_time" },
+          sessionHours: { $first: { $ifNull: ["$hours_taken", 1] } },
           sessionTotal: { $sum: { $cond: [{ $ifNull: ["$records._id", false] }, 1, 0] } },
-          sessionPresent: { $sum: { $cond: [{ $eq: ["$records.status", "present"] }, 1, 0] } }
+          sessionPresent: { $sum: { $cond: [{ $in: ["$records.status", ["present", "late"]] }, 1, 0] } }
         }
       },
       {
         $group: {
           _id: "$_id.subject",
-          totalClasses: { $sum: 1 },
-          totalAttendanceAllSessions: { $sum: "$sessionTotal" },
-          presentAttendanceAllSessions: { $sum: "$sessionPresent" },
+          totalClasses: { $sum: "$sessionHours" },
+          totalAttendanceAllSessions: { $sum: { $multiply: ["$sessionTotal", "$sessionHours"] } },
+          presentAttendanceAllSessions: { $sum: { $multiply: ["$sessionPresent", "$sessionHours"] } },
           sessions: {
             $push: {
               start_time: "$_id.start_time",

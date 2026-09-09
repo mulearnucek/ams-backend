@@ -58,6 +58,7 @@ export const getReport = async (
       _id: s._id,
       start_time: s.start_time,
       end_time: s.end_time,
+      hours_taken: s.hours_taken || 1,
       session_type: s.session_type,
     }));
 
@@ -65,6 +66,7 @@ export const getReport = async (
 
     sessions.forEach(session => {
       const sessionId = session._id.toString();
+      const sessionHours = session.hours_taken || 1;
 
       session.records.forEach((record: any) => {
         if (!record.student) return;
@@ -85,9 +87,9 @@ export const getReport = async (
 
         const studentData = studentMap.get(studentId);
         studentData.attendance[sessionId] = record.status;
-        studentData.totalSessions += 1;
-        if (record.status === "present") {
-          studentData.totalPresent += 1;
+        studentData.totalSessions += sessionHours;
+        if (record.status === "present" || record.status === "late") {
+          studentData.totalPresent += sessionHours;
         }
       });
     });

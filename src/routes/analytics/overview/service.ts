@@ -61,8 +61,16 @@ export const getOverviewHandler = async (
         {
           $group: {
             _id: { student: "$records.student", batch: "$batch" },
-            total: { $sum: 1 },
-            present: { $sum: { $cond: [{ $eq: ["$records.status", "present"] }, 1, 0] } },
+            total: { $sum: { $ifNull: ["$hours_taken", 1] } },
+            present: {
+              $sum: {
+                $cond: [
+                  { $in: ["$records.status", ["present", "late"]] },
+                  { $ifNull: ["$hours_taken", 1] },
+                  0,
+                ],
+              },
+            },
           },
         },
         {

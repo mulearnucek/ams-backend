@@ -90,11 +90,17 @@ export const getStats = async (
       {
         $group: {
           _id: "$subject",
-          totalClasses: { $sum: 1 },
+          totalClasses: { $sum: { $ifNull: ["$hours_taken", 1] } },
           attendedClasses: {
-            $sum: { $cond: [{ $eq: ["$records.status", "present"] }, 1, 0] }
-          }
-        }
+            $sum: {
+              $cond: [
+                { $in: ["$records.status", ["present", "late"]] },
+                { $ifNull: ["$hours_taken", 1] },
+                0,
+              ],
+            },
+          },
+        },
       },
       {
         $lookup: {

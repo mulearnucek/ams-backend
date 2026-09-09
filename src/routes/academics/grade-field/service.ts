@@ -24,8 +24,16 @@ async function computeAttendanceMarks(
     {
       $group: {
         _id: "$records.student",
-        total: { $sum: 1 },
-        attended: { $sum: { $cond: [{ $in: ["$records.status", ATTENDED_STATUSES] }, 1, 0] } },
+        total: { $sum: { $ifNull: ["$hours_taken", 1] } },
+        attended: {
+          $sum: {
+            $cond: [
+              { $in: ["$records.status", ATTENDED_STATUSES] },
+              { $ifNull: ["$hours_taken", 1] },
+              0,
+            ],
+          },
+        },
       },
     },
   ]);
@@ -70,7 +78,7 @@ async function syncAttendanceEntries(gradeField: { _id: unknown; grade_sheet?: u
     user: new mongoose.Types.ObjectId(user),
     mark,
     is_absent: false,
-    remarks: `${attended}/${total}`,
+    remarks: `${attended}/${total} hrs`,
     updated_at: now,
   }));
 
